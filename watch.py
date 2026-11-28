@@ -44,7 +44,6 @@ COLOR_HIGHLIGHTED = 0xE74C3C
 COLOR_STANDARD = 0x3498DB
 
 _thread_local = threading.local()
-_discord_session = None
 _denied_urls = set()
 _denied_urls_lock = threading.Lock()
 
@@ -105,25 +104,21 @@ def get_session():
 
 
 def get_discord_session():
-    global _discord_session
+    session = requests.Session()
+    session.headers.update({
+        "User-Agent": "Mozilla/5.0",
+    })
 
-    if _discord_session is None:
-        session = requests.Session()
-        session.headers.update({
-            "User-Agent": "Mozilla/5.0",
-        })
+    adapter = HTTPAdapter(
+        pool_connections=1,
+        pool_maxsize=1,
+        max_retries=0,
+    )
 
-        adapter = HTTPAdapter(
-            pool_connections=1,
-            pool_maxsize=1,
-            max_retries=0,
-        )
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
 
-        session.mount("http://", adapter)
-        session.mount("https://", adapter)
-        _discord_session = session
-
-    return _discord_session
+    return session
 
 
 def load_targets():
@@ -488,15 +483,13 @@ def save_state(state):
     os.replace(temp_path, STATE_PATH)
 
 
-def discord_webhook(messages):
+def discord_webhook(messages, session):
     webhook_url = os.environ.get(
         "DISCORD_WEBHOOK_URL", ""
     ).strip()
 
     if not webhook_url:
         raise RuntimeError("DISCORD_WEBHOOK_URL が未設定です")
-
-    session = get_discord_session()
 
     for message in messages:
         embeds = message.get("embeds", [])
@@ -1165,23 +1158,24 @@ def monitor(booking_executor, background, booking_jobs, lines, allow_booking):
             print("\n通知メッセージ数:", total_batches)
             print("Embed数:", sum(len(message["embeds"]) for message in messages))
 
-            for index, message in enumerate(messages):
-                print(f"Discord送信: {index + 1}/{total_batches} （1メッセージ）")
-                with timed_step(f"Discord送信 {index + 1}/{total_batches}"):
-                    discord_webhook([message])
-                delivered_indexes.add(index)
+            with get_discord_session() as session:
+                for index, message in enumerate(messages):
+                    print(f"Discord送信: {index + 1}/{total_batches} （1メッセージ）")
+                    with timed_step(f"Discord送信 {index + 1}/{total_batches}"):
+                        discord_webhook([message], session)
+                    delivered_indexes.add(index)
 
-                for tag, indexes in tag_message_indexes.items():
-                    if tag in committed_tags:
-                        continue
+                    for tag, indexes in tag_message_indexes.items():
+                        if tag in committed_tags:
+                            continue
 
-                    if indexes.issubset(delivered_indexes):
-                        target_id, month_key = tag
-                        state[target_id]["months"][month_key] = tag_current_data[tag]
-                        committed_tags.add(tag)
+                        if indexes.issubset(delivered_indexes):
+                            target_id, month_key = tag
+                            state[target_id]["months"][month_key] = tag_current_data[tag]
+                            committed_tags.add(tag)
 
-                with timed_step("通知後の状態保存"):
-                    save_state(state)
+                    with timed_step("通知後の状態保存"):
+                        save_state(state)
 
             print(f"\n通知送信成功: {len(all_notices)}件")
 
