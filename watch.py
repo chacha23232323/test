@@ -70,6 +70,13 @@ def log_duration(label, start, end, result="完了"):
     )
 
 
+def error_label(error):
+    name = type(error).__name__
+    if isinstance(error, requests.HTTPError) and error.response is not None:
+        return f"{name}: {error.response.status_code}"
+    return name
+
+
 @contextmanager
 def timed_step(label):
     start = time.perf_counter()
@@ -788,7 +795,7 @@ def recheck_month(target_id, year, month, url, days, started, booking_round, req
             print(f"追加確認休止 {label}: {error}", flush=True)
             had_error = True
         except Exception as error:
-            print(f"追加確認失敗 {label} +{offset}秒 ({type(error).__name__})", flush=True)
+            print(f"追加確認失敗 {label} +{offset}秒 ({error_label(error)})", flush=True)
             had_error = True
         finally:
             request_slots.release()
@@ -1080,7 +1087,10 @@ def monitor(booking_executor, background, booking_jobs, lines, allow_booking):
 
             except Exception as error:
                 failures.append(target_id)
-                print(f"ERROR target={target_id}: {type(error).__name__}: {error}")
+                if isinstance(error, requests.HTTPError):
+                    print(f"ERROR target={target_id}: {error_label(error)}")
+                else:
+                    print(f"ERROR target={target_id}: {type(error).__name__}: {error}")
 
     all_notices = []
     tag_current_data = {}
@@ -1168,7 +1178,6 @@ def monitor(booking_executor, background, booking_jobs, lines, allow_booking):
                     for tag, indexes in tag_message_indexes.items():
                         if tag in committed_tags:
                             continue
-
                         if indexes.issubset(delivered_indexes):
                             target_id, month_key = tag
                             state[target_id]["months"][month_key] = tag_current_data[tag]
