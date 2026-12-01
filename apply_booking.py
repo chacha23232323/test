@@ -91,13 +91,105 @@ class RetryableBookingError(BookingFlowError):
     pass
 
 
+# Only fixed labels and known routes are emitted; never print raw HTML or URLs.
+_DIAGNOSTIC_ROUTES = frozenset({
+    "/", "/apply/empty_new", "/apply/empty_calendar", "/apply/create",
+    "/apply/rule", "/apply/email_input", "/login", "/logout",
+    "/users/sign_in", "/sign_in", "/error", "/maintenance",
+})
+_DIAGNOSTIC_MARKERS = (
+    ("アクセス制限", ("アクセス制限", "アクセスが集中", "access denied", "too many requests", "rate limit", "forbidden")),
+    ("本人確認", ("人間であることを確認", "captcha", "verify you are human", "just a moment")),
+    ("ログイン", ("ログイン", "サインイン", "sign in", "log in", "login")),
+    ("セッション期限切れ", ("セッションがタイムアウト", "セッションの有効期限", "session expired", "session timeout")),
+    ("メンテナンス", ("メンテナンス", "maintenance")),
+    ("サーバーエラー", ("サーバーエラー", "internal server error", "bad gateway", "service unavailable", "gateway timeout")),
+    ("エラー", ("エラーが発生", "申込データにエラー", "エラー画面", "error", "not found")),
+    ("空室なし・満室", ("満室", "空室がありません", "空きがありません", "空室はありません", "空きはありません", "空室なし", "空きなし")),
+    ("申込不可", ("申込できません", "申し込みできません", "申込可能な日付がありません", "受付を終了", "受付終了", "受付期間外")),
+    ("申込関連", ("申込", "申し込み", "予約", "空き検索")),
+)
+
+
+def diagnostic_route(url):
+    parsed = urlsplit(url or "")
+    expected = urlsplit(booking_origin())
+    if (parsed.scheme, parsed.netloc) != (expected.scheme, expected.netloc):
+        return "設定外の接続先"
+    path = parsed.path.rstrip("/") or "/"
+    return path if path in _DIAGNOSTIC_ROUTES else "未登録のパス（非表示）"
+
+
+def diagnostic_markers(value):
+    normalized = re.sub(r"\s+", " ", value or "").casefold()
+    return [label for label, words in _DIAGNOSTIC_MARKERS
+            if any(word.casefold() in normalized for word in words)]
+
+
+def log_response_diagnostic(response, stage, page=None, requested_url=None):
+    """Best-effort, failure-only diagnostics without recording secrets or making requests."""
+    try:
+        if response is None:
+            print(f"[応答診断] {stage} | HTTP応答なし", flush=True)
+            return
+        history = response.history or []
+        if requested_url is None:
+            first = history[0] if history else response
+            requested_url = first.request.url if first.request is not None else first.url
+        print(
+            f"[応答診断] {stage} | HTTP={response.status_code}"
+            f" | 応答サイズ={len(response.content)} bytes"
+            f" | 開始パス={diagnostic_route(requested_url)}"
+            f" | 最終パス={diagnostic_route(response.url)}"
+            f" | リダイレクト={len(history)}回",
+            flush=True,
+        )
+        if history:
+            transitions = [
+                f"HTTP {item.status_code} {diagnostic_route(item.url)}"
+                for item in history
+            ]
+            transitions.append(f"HTTP {response.status_code} {diagnostic_route(response.url)}")
+            print(f"[応答診断] 遷移履歴: {' -> '.join(transitions)}", flush=True)
+        if page is None:
+            page = BeautifulSoup(response.text, "lxml")
+        title = page.title.get_text(" ", strip=True) if page.title else ""
+        title_markers = diagnostic_markers(title)
+        body = (page.body or page).get_text(" ", strip=True)
+        body_markers = diagnostic_markers(body)
+        csrf_meta = page.select_one('meta[name="csrf-token"]')
+        csrf_present = bool(csrf_meta and csrf_meta.get("content"))
+        print(
+            f"[応答診断] タイトル有無={'あり' if title else 'なし'}"
+            f" | タイトル分類={','.join(title_markers) or '該当なし'}"
+            f" | 本文の定型文言分類={','.join(body_markers) or '該当なし'}",
+            flush=True,
+        )
+        print(
+            f"[応答診断] 全フォーム数={len(page.select('form'))}"
+            f" | 対象フォーム数={len(page.select('form#new_apply'))}"
+            f" | 日付選択欄数={len(page.select('select[name=\"apply[join_time]\"]'))}"
+            f" | CSRF={'あり' if csrf_present else 'なし'}",
+            flush=True,
+        )
+    except Exception as error:
+        # Diagnostic failures must not change the original exception or exit code.
+        try:
+            print(f"[応答診断] 詳細取得失敗 ({type(error).__name__})", flush=True)
+        except Exception:
+            pass
+
+
 class BookingSession(requests.Session):
     def request(self, *args, **kwargs):
+        response = None
         try:
             check_booking_access()
             response = super().request(*args, **kwargs)
             check_site_status(response.status_code, response.headers.get("Retry-After"))
         except (BookingAccessDenied, BookingAccessPaused) as error:
+            if response is not None:
+                log_response_diagnostic(response, "アクセス状態判定")
             print(f"{type(error).__name__}: {error}", file=sys.stderr, flush=True)
             flush_metrics()
             raise
@@ -305,37 +397,46 @@ def run_booking(args):
     session = BookingSession()
     session.headers.update({"User-Agent": "Mozilla/5.0", "Accept-Language": "ja,en-US;q=0.8,en;q=0.7"})
     with timed_step('申込フォーム GET'), retryable_search_request():
-        response = session.get(apply_url, timeout=TIMEOUT)
-        response.raise_for_status()
+        try:
+            response = session.get(apply_url, timeout=TIMEOUT)
+            response.raise_for_status()
+        except requests.RequestException as error:
+            log_response_diagnostic(error.response, "初期GET失敗", requested_url=apply_url)
+            raise
     with timed_step('フォーム解析・検索条件準備'):
-        page = BeautifulSoup(response.text, "lxml")
-        check_challenge(page)
-        form = page.select_one("form#new_apply")
-        csrf_meta = page.select_one('meta[name="csrf-token"]')
-        csrf_token = csrf_meta.get("content") if csrf_meta else ""
+        page = None
+        try:
+            page = BeautifulSoup(response.text, "lxml")
+            check_challenge(page)
+            form = page.select_one("form#new_apply")
+            csrf_meta = page.select_one('meta[name="csrf-token"]')
+            csrf_token = csrf_meta.get("content") if csrf_meta else ""
 
-        if not csrf_token:
-            raise RuntimeError("CSRF tokenが取得できません")
-        if not form:
-            fail("申込フォームが見つかりません。ログイン画面・エラー画面・画面変更の可能性があります")
+            if not csrf_token:
+                raise RuntimeError("CSRF tokenが取得できません")
+            if not form:
+                fail("申込フォームが見つかりません。ログイン画面・エラー画面・画面変更の可能性があります")
 
-        form_data = form_values(form)
-        dates = {option.get("value") for option in form.select("select[name='apply[join_time]'] option")}
-        if args.date not in dates:
-            fail("指定日は現在申込可能な日付一覧にありません")
-        form_data.update({
-            "apply[join_time]": args.date,
-            "apply[night_count]": str(args.nights),
-            "apply[stay_persons]": str(args.persons),
-            "apply[hope_rooms]": str(args.rooms),
-        })
-        for index, count in enumerate(room_persons, start=1):
-            form_data[f"apply[hope_room{index}]"] = str(count)
-        search_button = page.select_one("input[value='空き検索'][onclick]")
-        token_match = re.search(r"coma_search\(['\"]([^'\"]+)", search_button.get("onclick", "")) if search_button else None
-        if not token_match:
-            fail("空き検索用のページ情報を特定できません")
-        search_url = booking_url(response.url, "empty_new?s=" + token_match.group(1))
+            form_data = form_values(form)
+            dates = {option.get("value") for option in form.select("select[name='apply[join_time]'] option")}
+            if args.date not in dates:
+                fail("指定日は現在申込可能な日付一覧にありません")
+            form_data.update({
+                "apply[join_time]": args.date,
+                "apply[night_count]": str(args.nights),
+                "apply[stay_persons]": str(args.persons),
+                "apply[hope_rooms]": str(args.rooms),
+            })
+            for index, count in enumerate(room_persons, start=1):
+                form_data[f"apply[hope_room{index}]"] = str(count)
+            search_button = page.select_one("input[value='空き検索'][onclick]")
+            token_match = re.search(r"coma_search\(['\"]([^'\"]+)", search_button.get("onclick", "")) if search_button else None
+            if not token_match:
+                fail("空き検索用のページ情報を特定できません")
+            search_url = booking_url(response.url, "empty_new?s=" + token_match.group(1))
+        except Exception:
+            log_response_diagnostic(response, "初期フォーム解析失敗", page, apply_url)
+            raise
     with timed_step('部屋検索 POST'), retryable_search_request():
         search_response = session.post(
             search_url,
