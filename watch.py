@@ -22,6 +22,7 @@ from requests.adapters import HTTPAdapter
 from lxml import html as lxml_html
 from booking_ledger import (
     BOOKING_OK, BOOKING_FAILED, BOOKING_RETRY, BOOKING_PAUSED, BOOKING_DEFERRED,
+    BOOKING_NO_AVAILABILITY,
     BookingAccessDenied, BookingAccessPaused, cooldown_remaining,
     deferred_ledger_enabled, booking_operation_lock, recover_local_attempt, local_attempt_path,
     booking_paused, check_booking_access, check_site_status, snapshot_path, publish_snapshot,
@@ -338,6 +339,9 @@ def run_auto_booking(facility_id, day, detected_at):
     except subprocess.CalledProcessError as error:
         if recover_failed_child(facility_id, day):
             return BOOKING_FAILED
+        if error.returncode == BOOKING_NO_AVAILABILITY:
+            print(f"自動申込見送り: {key} (空室消失)", flush=True)
+            return BOOKING_NO_AVAILABILITY
         if error.returncode == BOOKING_RETRY:
             print(f"自動申込の再確認対象: {key}", flush=True)
             return BOOKING_RETRY
@@ -987,7 +991,7 @@ def run_monitor(hourly=False):
 
         with timed_step("残りの申込完了待ち"):
             for job in booking_jobs.values():
-                if job.result() != BOOKING_OK:
+                if job.result() not in (BOOKING_OK, BOOKING_NO_AVAILABILITY):
                     ok = False
     if not ok:
         sys.exit(1)
@@ -1026,7 +1030,7 @@ def monitor(booking_executor, background, booking_jobs, lines, allow_booking):
     months_to_scan = target_months(today)
     jobs = {}
     for key, job in list(booking_jobs.items()):
-        if job.done() and job.result() in (BOOKING_RETRY, BOOKING_DEFERRED):
+        if job.done() and job.result() in (BOOKING_RETRY, BOOKING_DEFERRED, BOOKING_NO_AVAILABILITY):
             if job.result() == BOOKING_RETRY:
                 auto_ok = False
             del booking_jobs[key]
