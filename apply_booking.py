@@ -1,3 +1,4 @@
+
 """Search availability and request email verification for an application."""
 
 import time
@@ -91,12 +92,13 @@ class RetryableBookingError(BookingFlowError):
     pass
 
 
-# Only fixed labels and known routes are emitted; never print raw HTML or URLs.
+# Never print raw HTML, full URLs or form values.
 _DIAGNOSTIC_ROUTES = frozenset({
     "/", "/apply/empty_new", "/apply/empty_calendar", "/apply/create",
     "/apply/rule", "/apply/email_input", "/login", "/logout",
     "/users/sign_in", "/sign_in", "/error", "/maintenance",
 })
+
 _DIAGNOSTIC_MARKERS = (
     ("アクセス制限", ("アクセス制限", "アクセスが集中", "access denied", "too many requests", "rate limit", "forbidden")),
     ("本人確認", ("人間であることを確認", "captcha", "verify you are human", "just a moment")),
@@ -108,6 +110,17 @@ _DIAGNOSTIC_MARKERS = (
     ("空室なし・満室", ("満室", "空室がありません", "空きがありません", "空室はありません", "空きはありません", "空室なし", "空きなし")),
     ("申込不可", ("申込できません", "申し込みできません", "申込可能な日付がありません", "受付を終了", "受付終了", "受付期間外")),
     ("申込関連", ("申込", "申し込み", "予約", "空き検索")),
+)
+
+_DIAGNOSTIC_ERROR_SELECTORS = (
+    "#flash_error_messages, "
+    "#error_explanation, "
+    ".alert-danger, "
+    ".alert-error, "
+    ".error-message, "
+    ".error_messages, "
+    ".notice, "
+    "[role='alert']"
 )
 
 
@@ -122,20 +135,125 @@ def diagnostic_route(url):
 
 def diagnostic_markers(value):
     normalized = re.sub(r"\s+", " ", value or "").casefold()
-    return [label for label, words in _DIAGNOSTIC_MARKERS
-            if any(word.casefold() in normalized for word in words)]
+    return [
+        label for label, words in _DIAGNOSTIC_MARKERS
+        if any(word.casefold() in normalized for word in words)
+    ]
+
+
+def diagnostic_text_enabled():
+    return os.environ.get(
+        "BOOKING_DIAGNOSTIC_TEXT", ""
+    ).strip().lower() in ("1", "true", "yes", "on")
+
+
+def sanitize_diagnostic_text(value, limit=500):
+    """Best-effort redaction for optional diagnostic text."""
+    value = str(value or "")
+    value = re.sub(r"\s+", " ", value).strip()
+
+    sensitive_values = set()
+
+    for key, secret in os.environ.items():
+        if not secret:
+            continue
+
+        if any(word in key.upper() for word in (
+            "TOKEN", "SECRET", "PASSWORD", "EMAIL",
+            "OAUTH", "APPLICANT", "WEBHOOK", "URL",
+            "SENDER", "KEY",
+        )):
+            sensitive_values.add(secret)
+
+            # Also redact individual values in JSON settings.
+            try:
+                decoded = json.loads(secret)
+            except (ValueError, TypeError):
+                continue
+
+            pending = [decoded]
+
+            while pending:
+                item = pending.pop()
+
+                if isinstance(item, dict):
+                    pending.extend(item.values())
+                elif isinstance(item, list):
+                    pending.extend(item)
+                elif isinstance(item, str):
+                    sensitive_values.add(item)
+
+    for secret in sorted(sensitive_values, key=len, reverse=True):
+        if len(secret) >= 2:
+            value = value.replace(secret, "[非表示]")
+
+    # URLs
+    value = re.sub(
+        r"https?://[^\s<>\"']+",
+        "[URL非表示]",
+        value,
+        flags=re.IGNORECASE,
+    )
+
+    # Email addresses
+    value = re.sub(
+        r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+"
+        r"@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",
+        "[メール非表示]",
+        value,
+    )
+
+    # Token-like strings
+    value = re.sub(
+        r"[A-Za-z0-9_+/=%-]{24,}",
+        "[識別子非表示]",
+        value,
+    )
+
+    # Phone numbers and long numeric identifiers
+    value = re.sub(
+        r"(?<!\d)\+?\d[\d ()-]{8,}\d(?!\d)",
+        "[番号非表示]",
+        value,
+    )
+
+    # Postal codes
+    value = re.sub(
+        r"(?<!\d)\d{3}[-－]\d{4}(?!\d)",
+        "[郵便番号非表示]",
+        value,
+    )
+
+    # Remove control characters and workflow command delimiters.
+    value = re.sub(r"[\x00-\x1f\x7f-\x9f]", "", value)
+    value = value.replace("::", "：：")
+
+    if len(value) > limit:
+        value = value[:limit] + "…"
+
+    return value
 
 
 def log_response_diagnostic(response, stage, page=None, requested_url=None):
-    """Best-effort, failure-only diagnostics without recording secrets or making requests."""
+    """Best-effort, failure-only diagnostics without additional requests."""
     try:
         if response is None:
-            print(f"[応答診断] {stage} | HTTP応答なし", flush=True)
+            print(
+                f"[応答診断] {stage} | HTTP応答なし",
+                flush=True,
+            )
             return
+
         history = response.history or []
+
         if requested_url is None:
             first = history[0] if history else response
-            requested_url = first.request.url if first.request is not None else first.url
+            requested_url = (
+                first.request.url
+                if first.request is not None
+                else first.url
+            )
+
         print(
             f"[応答診断] {stage} | HTTP={response.status_code}"
             f" | 応答サイズ={len(response.content)} bytes"
@@ -144,38 +262,141 @@ def log_response_diagnostic(response, stage, page=None, requested_url=None):
             f" | リダイレクト={len(history)}回",
             flush=True,
         )
+
         if history:
             transitions = [
                 f"HTTP {item.status_code} {diagnostic_route(item.url)}"
                 for item in history
             ]
-            transitions.append(f"HTTP {response.status_code} {diagnostic_route(response.url)}")
-            print(f"[応答診断] 遷移履歴: {' -> '.join(transitions)}", flush=True)
+            transitions.append(
+                f"HTTP {response.status_code} {diagnostic_route(response.url)}"
+            )
+            print(
+                f"[応答診断] 遷移履歴: {' -> '.join(transitions)}",
+                flush=True,
+            )
+
         if page is None:
             page = BeautifulSoup(response.text, "lxml")
+
         title = page.title.get_text(" ", strip=True) if page.title else ""
         title_markers = diagnostic_markers(title)
+
         body = (page.body or page).get_text(" ", strip=True)
         body_markers = diagnostic_markers(body)
+
         csrf_meta = page.select_one('meta[name="csrf-token"]')
         csrf_present = bool(csrf_meta and csrf_meta.get("content"))
+
         print(
             f"[応答診断] タイトル有無={'あり' if title else 'なし'}"
             f" | タイトル分類={','.join(title_markers) or '該当なし'}"
             f" | 本文の定型文言分類={','.join(body_markers) or '該当なし'}",
             flush=True,
         )
+
+        form_count = len(page.select("form"))
+        target_form_count = len(page.select("form#new_apply"))
+        date_field_count = len(
+            page.select('select[name="apply[join_time]"]')
+        )
+
         print(
-            f"[応答診断] 全フォーム数={len(page.select('form'))}"
-            f" | 対象フォーム数={len(page.select('form#new_apply'))}"
-            f" | 日付選択欄数={len(page.select('select[name=\"apply[join_time]\"]'))}"
+            f"[応答診断] 全フォーム数={form_count}"
+            f" | 対象フォーム数={target_form_count}"
+            f" | 日付選択欄数={date_field_count}"
             f" | CSRF={'あり' if csrf_present else 'なし'}",
             flush=True,
         )
+
+        # Additional structural diagnostics.
+        error_elements = page.select(_DIAGNOSTIC_ERROR_SELECTORS)
+
+        error_markers = diagnostic_markers(
+            " ".join(
+                element.get_text(" ", strip=True)
+                for element in error_elements
+            )
+        )
+
+        print(
+            f"[応答診断] エラー表示要素数={len(error_elements)}"
+            f" | エラー文言分類={','.join(error_markers) or '該当なし'}"
+            f" | 本文文字数={len(body)}"
+            f" | 見出し数={len(page.select('h1, h2, h3'))}",
+            flush=True,
+        )
+
+        if not diagnostic_text_enabled():
+            print(
+                "[応答診断] 詳細文言出力=無効",
+                flush=True,
+            )
+            return
+
+        # Optional text diagnostics. Redaction is best-effort.
+        safe_title = sanitize_diagnostic_text(title, limit=150)
+
+        print(
+            f"[応答診断] ページタイトル: {safe_title or 'なし'}",
+            flush=True,
+        )
+
+        messages = []
+
+        for element in error_elements:
+            message = sanitize_diagnostic_text(
+                element.get_text(" ", strip=True),
+                limit=300,
+            )
+
+            if message and message not in messages:
+                messages.append(message)
+
+            if len(messages) >= 5:
+                break
+
+        print(
+            f"[応答診断] エラーメッセージ: "
+            f"{' / '.join(messages) or '検出なし'}",
+            flush=True,
+        )
+
+        # Use a separate parsed document to preserve the original page.
+        diagnostic_page = BeautifulSoup(response.text, "lxml")
+
+        for element in diagnostic_page.select(
+            "script, style, noscript, template, "
+            "svg, form, input, select, textarea, "
+            "[hidden], [aria-hidden='true']"
+        ):
+            if element.parent is not None:
+                element.decompose()
+
+        content = (
+            diagnostic_page.select_one("main")
+            or diagnostic_page.select_one("#content")
+            or diagnostic_page.body
+            or diagnostic_page
+        )
+
+        excerpt = sanitize_diagnostic_text(
+            content.get_text(" ", strip=True),
+            limit=500,
+        )
+
+        print(
+            f"[応答診断] 本文抜粋: {excerpt or 'なし'}",
+            flush=True,
+        )
+
     except Exception as error:
         # Diagnostic failures must not change the original exception or exit code.
         try:
-            print(f"[応答診断] 詳細取得失敗 ({type(error).__name__})", flush=True)
+            print(
+                f"[応答診断] 詳細取得失敗 ({type(error).__name__})",
+                flush=True,
+            )
         except Exception:
             pass
 
