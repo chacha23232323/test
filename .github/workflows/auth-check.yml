@@ -1,0 +1,81 @@
+
+name: Auth Check
+
+on:
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+
+    steps:
+      - name: Check credentials
+        env:
+          BOOKING_GMAIL_OAUTH: ${{ secrets.BOOKING_GMAIL_OAUTH }}
+          BOOKING_EMAIL: ${{ secrets.BOOKING_EMAIL }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import json
+          import urllib.request
+          import urllib.parse
+          import urllib.error
+
+          def request(stage, url, data=None, headers=None):
+              req = urllib.request.Request(
+                  url, data=data, headers=headers or {}
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=15) as res:
+                      print(f"{stage}: OK (HTTP {res.status})")
+                      return json.load(res)
+              except urllib.error.HTTPError as e:
+                  print(f"{stage}: FAILED (HTTP {e.code})")
+                  try:
+                      error = json.loads(e.read()).get("error")
+                      if error in ("invalid_grant", "invalid_client",
+                                   "unauthorized_client", "invalid_scope"):
+                          print(f"Error: {error}")
+                  except Exception:
+                      pass
+                  raise SystemExit(1)
+
+          oauth = json.loads(os.environ["BOOKING_GMAIL_OAUTH"])
+
+          data = urllib.parse.urlencode({
+              "client_id": oauth["client_id"],
+              "client_secret": oauth["client_secret"],
+              "refresh_token": oauth["refresh_token"],
+              "grant_type": "refresh_token"
+          }).encode()
+
+          token = request(
+              "Token refresh",
+              "https://oauth2.googleapis.com/token",
+              data=data
+          )
+
+          headers = {
+              "Authorization": "Bearer " + token["access_token"]
+          }
+
+          profile = request(
+              "Gmail profile",
+              "https://gmail.googleapis.com/gmail/v1/users/me/profile",
+              headers=headers
+          )
+
+          if profile["emailAddress"].casefold() != os.environ["BOOKING_EMAIL"].casefold():
+              raise SystemExit("Account match: FAILED")
+
+          print("Account match: OK")
+
+          request(
+              "Gmail search",
+              "https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=1",
+              headers=headers
+          )
+
+          print("Authentication check completed successfully.")
+          PY
