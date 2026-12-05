@@ -11,6 +11,7 @@ import os
 import re
 import signal
 import sys
+from pathlib import Path
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from urllib.parse import urljoin, urlsplit
@@ -28,6 +29,26 @@ from finish_booking import booking_origin, config_from_env, final_submission, gm
 
 TIMEOUT = (10, 30)
 _metric_lines = []
+_failure_stage = None
+_last_http = None
+_requires_review = False
+_active_stage = None
+_last_http_stage = None
+_failure_http = None
+_failure_network = None
+
+
+def remember_network_failure(error):
+    global _failure_http, _failure_network
+    if isinstance(error, requests.HTTPError) and error.response is not None:
+        _failure_http = error.response.status_code
+        _failure_network = "HTTPエラー"
+    elif isinstance(error, requests.Timeout):
+        _failure_network = "通信タイムアウト"
+    elif isinstance(error, requests.ConnectionError):
+        _failure_network = "接続エラー"
+    elif isinstance(error, requests.RequestException):
+        _failure_network = "通信エラー"
 
 
 def queue_metric(message):
@@ -50,14 +71,21 @@ def handle_termination(signum, frame):
 
 @contextmanager
 def timed_step(label):
+    global _active_stage, _failure_stage
+    previous = _active_stage
+    _active_stage = label
     start = time.perf_counter()
     outcome = "完了"
     try:
         yield
-    except BaseException:
+    except BaseException as error:
         outcome = "中断"
+        if _failure_stage is None:
+            _failure_stage = label
+            remember_network_failure(error)
         raise
     finally:
+        _active_stage = previous
         end = time.perf_counter()
         key = os.environ.get("BOOKING_TIMING_KEY", "")
         queue_metric(
@@ -93,6 +121,112 @@ class RetryableBookingError(BookingFlowError):
 
 class NoAvailabilityError(BookingFlowError):
     pass
+
+
+# Only fixed messages are included in the result passed to the parent process.
+_SAFE_REASONS = (
+    "空室消失: 空き部屋なしの画面を確認しました",
+    "部屋選択前の一時的な通信エラー",
+    "部屋選択前の一時的なサーバーエラー",
+    "CSRF tokenが取得できません",
+    "申込フォームが見つかりません。ログイン画面・エラー画面・画面変更の可能性があります",
+    "指定日は現在申込可能な日付一覧にありません",
+    "空き検索用のページ情報を特定できません",
+    "空室一覧を含むJavaScriptレスポンスが見つかりません",
+    "検索結果のHTML形式が正しくありません",
+    "空室検索結果にチェックボックスがありません",
+    "空室検索結果にチェックボックスがありません。画面構造を確認してください",
+    "希望人数に合う空室が見つかりません",
+    "検索結果の一時セッション情報が見つかりません",
+    "施設側で申込エラーになりました。部屋は選択されていない可能性があります",
+    "個人情報の取扱い同意ボタンが見つかりません",
+    "同意操作の送信方法を特定できません",
+    "メールアドレス入力フォームが見つかりません",
+    "同意後のメール入力画面を確認できませんでした",
+    "メール送信後、サイトがセッションのタイムアウトを表示しました",
+    "本人確認画面が表示されました。手動で確認してください",
+    "BOOKING_EMAILに有効なメールアドレスを設定してください",
+    "設定と異なる申込先が指定されました",
+)
+
+
+def operation_result(error):
+    stage = _failure_stage or "処理結果確認"
+    text = str(error)
+    http = _failure_http
+    if isinstance(error, requests.HTTPError) and error.response is not None:
+        http = error.response.status_code
+    elif http is None and (_last_http_stage == stage or (stage, _last_http_stage) in {
+        ("フォーム解析・検索条件準備", "申込フォーム GET"),
+        ("検索結果解析・選択欄確認", "部屋検索 POST"),
+        ("部屋選択・送信準備", "部屋検索 POST"),
+    }):
+        http = _last_http
+    # Errors wrapped after a request can contain a fixed HTTP status; never transfer their full text.
+    if http is None and _requires_review:
+        match = re.search(r"(?:詳細: |\(HTTP |: HTTP )(?:HTTP )?([1-5]\d{2})(?!\d)", text)
+        if match and stage not in ("Gmail認証準備", "受付メール照合・最終申込", "受付済み記録"):
+            http = int(match.group(1))
+    if isinstance(error, NoAvailabilityError):
+        reason = "空室消失: 空き部屋なしの画面を確認しました"
+    elif isinstance(error, BookingAccessDenied):
+        reason = "本人確認画面が表示されました。手動で確認してください" if text in _SAFE_REASONS else "アクセス制限により中断"
+    elif isinstance(error, BookingAccessPaused):
+        reason = "アクセス休止により中断"
+    elif isinstance(error, requests.Timeout):
+        reason = "通信タイムアウト"
+    elif isinstance(error, requests.ConnectionError):
+        reason = "接続エラー"
+    elif isinstance(error, requests.HTTPError):
+        reason = "HTTPエラー"
+    elif isinstance(error, requests.RequestException):
+        reason = "通信エラー"
+    elif text in _SAFE_REASONS:
+        reason = text
+    elif text.startswith("検索結果のHTMLを取り出せません:"):
+        reason = "検索結果のHTMLを取り出せません"
+    elif text.startswith("メールフォームの送信項目が不足しています:"):
+        reason = "メールフォームの送信項目が不足しています"
+    elif text.startswith("確認メール送信後の完了画面を確認できませんでした"):
+        reason = "確認メール送信後の完了画面を確認できませんでした"
+    elif text.startswith("部屋選択以降の結果を確定できません。"):
+        reason = "部屋選択以降の結果を確定できません"
+        # Extract only an exact, pre-approved fragment from the wrapper.
+        for fixed in _SAFE_REASONS:
+            if f"詳細: {fixed}。" in text or f": {fixed}。" in text:
+                reason = fixed
+                break
+        if "詳細: Timeout。" in text or "詳細: ReadTimeout。" in text or "詳細: ConnectTimeout。" in text:
+            reason = "通信タイムアウト・結果未確定"
+        elif "確認メール送信後の完了画面を確認できませんでした" in text:
+            reason = "確認メール送信後の完了画面を確認できませんでした"
+    elif stage == "Gmail認証準備":
+        reason = "Gmail認証または代表者設定を確認できません"
+    elif stage == "受付メール照合・最終申込":
+        reason = "受付メール照合または最終申込を確認できません"
+    elif stage == "受付済み記録":
+        reason = "申込受付後の履歴記録を確認できません"
+    elif stage == "申込履歴確認":
+        reason = "申込履歴の確認に失敗しました"
+    elif isinstance(error, RetryableBookingError):
+        reason = "部屋選択前の一時的なエラー"
+    elif stage == "施設設定読込":
+        reason = "施設設定の確認に失敗しました"
+    else:
+        reason = "処理を完了できませんでした"
+    if _failure_network and _failure_network not in reason:
+        reason = f"{reason}（{_failure_network}）"
+    return {"reason": reason, "stage": stage, "http": http, "review": _requires_review}
+
+
+def write_operation_result(error):
+    path = os.environ.get("OPERATION_RESULT_PATH")
+    if not path:
+        return
+    try:
+        Path(path).write_text(json.dumps(operation_result(error), ensure_ascii=False), encoding="utf-8")
+    except Exception as report_error:
+        print(f"::warning::結果情報の記録失敗 ({type(report_error).__name__})", flush=True)
 
 
 # Never print raw HTML, full URLs or form values.
@@ -267,10 +401,14 @@ def log_response_diagnostic(response, stage, page=None, requested_url=None):
 
 class BookingSession(requests.Session):
     def request(self, *args, **kwargs):
+        global _last_http, _last_http_stage
         response = None
+        _last_http = None
+        _last_http_stage = _active_stage
         try:
             check_booking_access()
             response = super().request(*args, **kwargs)
+            _last_http = response.status_code
             check_site_status(response.status_code, response.headers.get("Retry-After"))
         except (BookingAccessDenied, BookingAccessPaused) as error:
             if response is not None:
@@ -293,10 +431,12 @@ def check_challenge(page):
 def retryable_search_request():
     try:
         yield
-    except (requests.Timeout, requests.ConnectionError):
+    except (requests.Timeout, requests.ConnectionError) as error:
+        remember_network_failure(error)
         raise RetryableBookingError("部屋選択前の一時的な通信エラー") from None
     except requests.HTTPError as error:
         if error.response is not None and error.response.status_code in (502, 504):
+            remember_network_failure(error)
             raise RetryableBookingError("部屋選択前の一時的なサーバーエラー") from None
         raise
 
@@ -433,6 +573,7 @@ def main():
 
 
 def run_booking(args):
+    global _requires_review, _failure_stage
     fast = deferred_ledger_enabled()
     ledger = None
     if os.environ.get("GITHUB_ACTIONS") == "true":
@@ -630,6 +771,7 @@ def run_booking(args):
     else:
         with timed_step('申込前の履歴記録'):
             sha = ledger.write("pending") if ledger else None
+    _requires_review = True
     try:
         since_ms = request_confirmation_email(session, create_url, form_data, args.email)
         flush_metrics()
@@ -644,6 +786,8 @@ def run_booking(args):
                 else:
                     sha = booking_step("メール送信完了記録", ledger.write, "email_sent", sha)
     except Exception as error:
+        if _failure_stage is None:
+            _failure_stage = _last_http_stage or "部屋選択以降"
         flush_metrics()
         if fast:
             try:
@@ -685,6 +829,7 @@ def run_booking(args):
         # HTTP exceptions can include the booking URL. Keep it out of Action logs.
         detail = str(error) if type(error) is RuntimeError else type(error).__name__
         raise RuntimeError(f"自動確定を確認できません: {detail}。Gmailと申込記録を確認してください。") from None
+    _requires_review = False
     print("申込完了画面と受付番号を確認しました。宿泊者の詳細登録は受付メールから行ってください。")
     publish_confirmed_reservation(args.facility_id, booking_name, args.date, args.nights)
 
@@ -732,6 +877,7 @@ def booking_step(label, operation, *args):
     try:
         return operation(*args)
     except Exception as error:
+        remember_network_failure(error)
         raise BookingFlowError(f"{label}: {booking_failure_detail(error)}") from None
 
 
@@ -792,19 +938,24 @@ if __name__ == "__main__":
     try:
         main()
     except NoAvailabilityError as error:
+        write_operation_result(error)
         print(str(error), flush=True)
         sys.exit(BOOKING_NO_AVAILABILITY)
     except RetryableBookingError as error:
+        write_operation_result(error)
         print(f"ERROR: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
         sys.exit(BOOKING_RETRY)
     except BookingAccessDenied as error:
+        write_operation_result(error)
         print(f"ERROR: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
         sys.exit(BOOKING_PAUSED)
     except BookingAccessPaused as error:
         # Only pre-ledger failures can reach this handler; later errors stay terminal.
+        write_operation_result(error)
         print(f"ERROR: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
         sys.exit(BOOKING_DEFERRED)
     except Exception as error:
+        write_operation_result(error)
         detail = "通信またはHTTPエラー" if isinstance(error, requests.RequestException) else str(error)
         print(f"ERROR: {type(error).__name__}: {detail}", file=sys.stderr, flush=True)
         sys.exit(BOOKING_FAILED)
