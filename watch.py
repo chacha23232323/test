@@ -310,34 +310,55 @@ def recover_failed_child(facility_id, day):
         return True
 
 
-def run_auto_booking(facility_id, day, detected_at):
+def read_operation_result(path):
+    try:
+        if path.stat().st_size > 8192:
+            return {}
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {}
+        return data
+    except (OSError, ValueError, UnicodeError):
+        return {}
+
+
+def run_auto_booking(facility_id, day, detected_at, report):
     if booking_paused():
+        report.update(reason="アクセス休止中のため未実行", stage="起動前")
         return BOOKING_DEFERRED
     key = f"{facility_id} {day}"
     log_duration("申込ワーカー待ち " + key, detected_at, time.perf_counter())
     print(f"自動申込確認: {facility_id} {day}", flush=True)
 
     try:
-        with timed_step("申込子プロセス全体 " + key):
-            subprocess.run(
-                [
-                    sys.executable,
-                    str(Path(__file__).with_name("apply_booking.py")),
-                    "--facility-id", facility_id,
-                    "--date", day,
-                    "--nights", "1",
-                    "--persons", "2",
-                    "--rooms", "1",
-                    "--room-persons", "2",
-                    "--finish-from-gmail",
-                ],
-                env={**os.environ, "BOOKING_DETECTED_AT": str(detected_at),
-                     "BOOKING_LAUNCHED_AT": str(time.perf_counter()), "BOOKING_TIMING_KEY": key},
-                check=True,
-                timeout=270,
-            )
+        with tempfile.TemporaryDirectory(prefix="operation-result-") as directory:
+            result_path = Path(directory) / "result.json"
+            try:
+                with timed_step("申込子プロセス全体 " + key):
+                    subprocess.run(
+                        [
+                            sys.executable,
+                            str(Path(__file__).with_name("apply_booking.py")),
+                            "--facility-id", facility_id,
+                            "--date", day,
+                            "--nights", "1",
+                            "--persons", "2",
+                            "--rooms", "1",
+                            "--room-persons", "2",
+                            "--finish-from-gmail",
+                        ],
+                        env={**os.environ, "BOOKING_DETECTED_AT": str(detected_at),
+                             "BOOKING_LAUNCHED_AT": str(time.perf_counter()), "BOOKING_TIMING_KEY": key,
+                             "OPERATION_RESULT_PATH": str(result_path)},
+                        check=True,
+                        timeout=270,
+                    )
+            finally:
+                report.update(read_operation_result(result_path))
     except subprocess.CalledProcessError as error:
         if recover_failed_child(facility_id, day):
+            report.update(review=True)
+            report.setdefault("reason", "処理履歴の手動確認が必要")
             return BOOKING_FAILED
         if error.returncode == BOOKING_NO_AVAILABILITY:
             print(f"自動申込見送り: {key} (空室消失)", flush=True)
@@ -348,9 +369,17 @@ def run_auto_booking(facility_id, day, detected_at):
         if error.returncode in (BOOKING_PAUSED, BOOKING_DEFERRED):
             return error.returncode
         print(f"自動申込を確認できませんでした: {key} (終了コード {error.returncode})", flush=True)
+        report.setdefault("reason", f"子プロセス異常終了 (終了コード {error.returncode})")
+        if not report.get("stage"):
+            report["review"] = True
         return BOOKING_FAILED
     except (subprocess.SubprocessError, OSError) as error:
-        recover_failed_child(facility_id, day)
+        recovered = recover_failed_child(facility_id, day)
+        report.setdefault("reason", "子プロセスのタイムアウト" if isinstance(error, subprocess.TimeoutExpired) else "子プロセス実行エラー")
+        report.setdefault("stage", "子プロセス")
+        # A killed process may already have sent a request.
+        if recovered or isinstance(error, subprocess.TimeoutExpired):
+            report["review"] = True
         print(
             f"自動申込を確認できませんでした: "
             f"{facility_id} {day} ({type(error).__name__})"
@@ -588,6 +617,109 @@ def format_japanese_date(day_text):
     )
 
 
+def operation_run_url():
+    server = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
+    repository = os.environ.get("GITHUB_REPOSITORY", "")
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    if (server == "https://github.com" and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository)
+            and run_id.isdigit()):
+        url = f"{server}/{repository}/actions/runs/{run_id}"
+        attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "")
+        return f"{url}/attempts/{attempt}" if attempt.isdigit() else url
+    return ""
+
+
+class OperationNotices:
+    def __init__(self, executor):
+        self.executor = executor
+        self.lock = threading.Lock()
+        self.sent = set()
+        self.latest = {}
+
+    def record(self, key, name, attempt, code, report):
+        with self.lock:
+            self.latest[key] = (name, attempt, code, dict(report))
+            if code not in (BOOKING_OK, BOOKING_RETRY, BOOKING_DEFERRED) or (
+                code in (BOOKING_RETRY, BOOKING_DEFERRED) and attempt >= MAX_BOOKING_ATTEMPTS
+            ):
+                self._queue(key, self.latest[key])
+
+    def finalize(self, key):
+        # Called only after the corresponding future is done, before removal or at shutdown.
+        with self.lock:
+            outcome = self.latest.pop(key, None)
+            if outcome is not None and outcome[2] != BOOKING_OK:
+                self._queue(key, outcome)
+
+    def _queue(self, key, outcome):
+        name, attempt, code, report = outcome
+        if code == BOOKING_OK:
+            return
+        facility_id, day = key
+        fallback = {
+            BOOKING_NO_AVAILABILITY: "空室消失",
+            BOOKING_RETRY: "一時的なエラーにより完了できませんでした",
+            BOOKING_PAUSED: "アクセス制限により中断",
+            BOOKING_DEFERRED: "アクセス休止により見送り",
+        }
+        reason = str(report.get("reason") or fallback.get(code, "処理結果を確認できませんでした"))[:250]
+        stage = str(report.get("stage") or "取得できず")[:100]
+        http = report.get("http")
+        http = http if type(http) is int and 100 <= http <= 599 else None
+        review = report.get("review") is True
+        signature = (key, code, reason, stage, http, review)
+        if signature in self.sent:
+            return
+        self.sent.add(signature)
+        try:
+            self.executor.submit(self._send, key, name, attempt, code, reason, stage, http, review)
+        except Exception as error:
+            self.sent.discard(signature)
+            print(f"::warning::結果通知の起動失敗 ({type(error).__name__})", flush=True)
+
+    @staticmethod
+    def _send(key, name, attempt, code, reason, stage, http, review):
+        try:
+            facility_id, day = key
+            if review:
+                title, color = "⚠️ 自動申込結果未確定・手動確認", COLOR_HIGHLIGHTED
+            elif code == BOOKING_NO_AVAILABILITY:
+                title, color = "🟠 自動申込見送り", 0xE67E22
+            elif code in (BOOKING_PAUSED, BOOKING_DEFERRED):
+                title, color = "🟠 自動申込中断", 0xE67E22
+            else:
+                title, color = "❌ 自動申込失敗", COLOR_HIGHLIGHTED
+            fields = [f"**{str(name or facility_id)[:200]}**", f"📅 {format_japanese_date(day)}｜1泊・2名", "",
+                      f"**原因：** {reason}", f"**失敗箇所：** {stage}",
+                      f"**HTTPステータス：** {http if http is not None else '取得できず'}",
+                      f"**試行回数：** {attempt}/{MAX_BOOKING_ATTEMPTS}"]
+            if code == BOOKING_RETRY:
+                fields.append("**再試行：** " + ("上限到達" if attempt >= MAX_BOOKING_ATTEMPTS else "今回の監視周期内で終了"))
+            if review:
+                fields.append("再実行する前に確認メールと申込状況を確認してください。")
+            url = operation_run_url()
+            if url:
+                fields += ["", f"🔗 [GitHub Actions 実行ログを確認]({url})"]
+            message = {"embeds": [{"title": title, "description": "\n".join(fields), "color": color,
+                                   "timestamp": datetime.now(JST).isoformat()}]}
+            with get_discord_session() as session:
+                discord_webhook([message], session)
+            print(f"結果通知送信成功: {facility_id} {day}", flush=True)
+        except Exception as error:
+            # Do not expose the webhook URL or change the monitoring result.
+            print(f"::warning::結果通知送信失敗 ({type(error).__name__})", flush=True)
+
+
+def execute_operation(facility_id, day, detected_at, name, attempt, notices):
+    report = {}
+    code = run_auto_booking(facility_id, day, detected_at, report)
+    try:
+        notices.record((facility_id, day), name, attempt, code, report)
+    except Exception as error:
+        print(f"::warning::結果通知の記録失敗 ({type(error).__name__})", flush=True)
+    return code
+
+
 def build_notice_blocks(entries, max_block_chars=3800):
     grouped = {}
 
@@ -727,9 +859,11 @@ RECHECK_INTERVAL = 4
 
 
 class BookingRound:
-    def __init__(self, executor, jobs):
+    def __init__(self, executor, jobs, notices, names):
         self.executor = executor
         self.jobs = jobs
+        self.notices = notices
+        self.names = names
         self.attempts = {}
         self.lock = threading.Lock()
 
@@ -757,7 +891,8 @@ class BookingRound:
             attempt = self.attempts.get(key, 0) + 1
             self.attempts[key] = attempt
             print(f"自動申込対象の空室を検知: {facility_id} {day} (試行 {attempt}/{MAX_BOOKING_ATTEMPTS})", flush=True)
-            self.jobs[key] = self.executor.submit(run_auto_booking, facility_id, day, detected_at)
+            self.jobs[key] = self.executor.submit(execute_operation, facility_id, day, detected_at,
+                                                  self.names.get(facility_id, facility_id), attempt, self.notices)
             return True
 
 
@@ -931,7 +1066,8 @@ def run_monitor(hourly=False):
     started = time.monotonic()
     end = started + 3600
     next_round = started
-    with ThreadPoolExecutor(max_workers=MAX_BOOKING_WORKERS) as booking_executor, ThreadPoolExecutor(max_workers=1) as settings_executor:
+    with ThreadPoolExecutor(max_workers=1) as notice_executor, ThreadPoolExecutor(max_workers=MAX_BOOKING_WORKERS) as booking_executor, ThreadPoolExecutor(max_workers=1) as settings_executor:
+        notices = OperationNotices(notice_executor)
         refresh = None
         initial_ready = True
         if snapshot_path() is not None:
@@ -973,7 +1109,7 @@ def run_monitor(hourly=False):
                 refresh = settings_executor.submit(fetch_checklist)
             try:
                 with ExitStack() as background:
-                    if not monitor(booking_executor, background, booking_jobs, lines, allow_booking):
+                    if not monitor(booking_executor, background, booking_jobs, lines, allow_booking, notices):
                         ok = False
             except (OSError, ValueError, RuntimeError) as error:
                 if not hourly:
@@ -990,14 +1126,15 @@ def run_monitor(hourly=False):
             time.sleep(max(0, next_round - time.monotonic()))
 
         with timed_step("残りの申込完了待ち"):
-            for job in booking_jobs.values():
+            for key, job in booking_jobs.items():
                 if job.result() not in (BOOKING_OK, BOOKING_NO_AVAILABILITY):
                     ok = False
+                notices.finalize(key)
     if not ok:
         sys.exit(1)
 
 
-def monitor(booking_executor, background, booking_jobs, lines, allow_booking):
+def monitor(booking_executor, background, booking_jobs, lines, allow_booking, notices):
     today = datetime.now(JST).date()
 
     with timed_step("施設・注目設定読込"):
@@ -1033,9 +1170,11 @@ def monitor(booking_executor, background, booking_jobs, lines, allow_booking):
         if job.done() and job.result() in (BOOKING_RETRY, BOOKING_DEFERRED, BOOKING_NO_AVAILABILITY):
             if job.result() == BOOKING_RETRY:
                 auto_ok = False
+            notices.finalize(key)
             del booking_jobs[key]
     booking_lock = threading.Lock()
-    booking_round = BookingRound(booking_executor, booking_jobs)
+    booking_round = BookingRound(booking_executor, booking_jobs, notices,
+                                 {str(target["id"]): target["name"] for target in targets})
     recheck_jobs = []
     request_slots = threading.BoundedSemaphore(MAX_WORKERS)
 
