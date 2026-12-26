@@ -3,23 +3,23 @@
 # 行末のIDコメントは自動判定に使うので消さないでください。
 
 - [x] test-00（土・日） <!-- test-00 -->
-- [x] test-01（土・日） <!-- test-01 -->
+- [ ] test-01 <!-- test-01 -->
 - [x] test-02（土・日） <!-- test-02 -->
 - [x] test-03（土・日） <!-- test-03 -->
 - [ ] test-04 <!-- test-04 -->
 - [ ] test-05 <!-- test-05 -->
-- [x] test-06（土・日） <!-- test-06 -->
+- [ ] test-06 <!-- test-06 -->
 - [ ] test-07 <!-- test-07 -->
-- [x] test-08（土・日） <!-- test-08 -->
+- [ ] test-08 <!-- test-08 -->
 - [ ] test-09 <!-- test-09 -->
 - [x] test-10（土・日） <!-- test-10 -->
 - [ ] test-11 <!-- test-11 -->
 - [ ] test-12 <!-- test-12 -->
 - [ ] test-13 <!-- test-13 -->
-- [x] test-14（土・日） <!-- test-14 -->
-- [x] test-15（土・日） <!-- test-15 -->
+- [ ] test-14 <!-- test-14 -->
+- [ ] test-15 <!-- test-15 -->
 - [ ] test-16 <!-- test-16 -->
-- [x] test-17（土・日） <!-- test-17 -->
+- [ ] test-17 <!-- test-17 -->
 - [ ] test-18 <!-- test-18 -->
 - [ ] test-19 <!-- test-19 -->
 - [ ] test-20 <!-- test-20 -->
@@ -67,23 +67,23 @@
 一覧にない施設は通知対象外になります。
 
 - [ ] test-00 <!-- test-00 -->
-- [ ] test-01 <!-- test-01 -->
+- [x] test-01（土・日） <!-- test-01 -->
 - [ ] test-02 <!-- test-02 -->
 - [ ] test-03 <!-- test-03 -->
 - [ ] test-04 <!-- test-04 -->
 - [ ] test-05 <!-- test-05 -->
-- [ ] test-06 <!-- test-06 -->
+- [x] test-06（土・日） <!-- test-06 -->
 - [ ] test-07 <!-- test-07 -->
-- [ ] test-08 <!-- test-08 -->
+- [x] test-08（土・日） <!-- test-08 -->
 - [ ] test-09 <!-- test-09 -->
 - [ ] test-10 <!-- test-10 -->
 - [ ] test-11 <!-- test-11 -->
 - [ ] test-12 <!-- test-12 -->
 - [ ] test-13 <!-- test-13 -->
-- [ ] test-14 <!-- test-14 -->
-- [ ] test-15 <!-- test-15 -->
+- [x] test-14（土・日） <!-- test-14 -->
+- [x] test-15（土・日） <!-- test-15 -->
 - [ ] test-16 <!-- test-16 -->
-- [ ] test-17 <!-- test-17 -->
+- [x] test-17（土・日） <!-- test-17 -->
 - [ ] test-18 <!-- test-18 -->
 - [ ] test-19 <!-- test-19 -->
 - [ ] test-20 <!-- test-20 -->
