@@ -30,6 +30,7 @@ from booking_ledger import (
 
 STATE_PATH = Path("state.json")
 AUTO_BOOKING_SECTION = "## 自動申込チェックリスト"
+MONITOR_SECTION = "## 監視・通知対象"
 JST = ZoneInfo("Asia/Tokyo")
 
 MAX_WORKERS = 17
@@ -208,7 +209,7 @@ def load_highlighted_ids(targets, lines):
     for line_number, line in enumerate(lines, start=1):
         stripped = line.strip()
 
-        if stripped == AUTO_BOOKING_SECTION:
+        if stripped in (AUTO_BOOKING_SECTION, MONITOR_SECTION):
             break
         if not stripped.startswith("- ["):
             continue
@@ -245,6 +246,88 @@ def load_highlighted_ids(targets, lines):
             highlighted_ids[target_id] = weekdays
 
     return highlighted_ids
+
+
+def load_monitored_ids(targets, lines):
+    valid_ids = {str(target["id"]) for target in targets}
+    sections = [
+        index
+        for index, line in enumerate(lines)
+        if line.strip() == MONITOR_SECTION
+    ]
+
+    if not sections:
+        return set(valid_ids)
+
+    if len(sections) > 1:
+        raise RuntimeError("監視・通知対象の見出しが重複しています")
+
+    checkbox_pattern = re.compile(
+        r"^\s*-\s+\[(?P<checked>[ xX])\]\s+"
+        r"(?P<label>.*?)\s*"
+        r"<!--\s*(?P<id>[A-Za-z0-9_-]+)\s*-->\s*$"
+    )
+
+    seen_ids = set()
+    monitored_ids = set()
+
+    for line_number, line in enumerate(lines[sections[0] + 1:], sections[0] + 2):
+        stripped = line.strip()
+
+        if stripped.startswith("#"):
+            break
+        if not stripped.startswith("- ["):
+            continue
+
+        match = checkbox_pattern.fullmatch(line)
+
+        if not match:
+            raise RuntimeError(
+                f"highlight.md {line_number}行目の監視・通知対象の形式が正しくありません"
+            )
+
+        target_id = match.group("id")
+
+        if target_id in seen_ids:
+            raise RuntimeError(
+                f"highlight.md の監視・通知対象に施設IDが重複しています: {target_id}"
+            )
+
+        seen_ids.add(target_id)
+
+        if match.group("checked").lower() == "x":
+            if target_id not in valid_ids:
+                raise RuntimeError(
+                    f"highlight.md の監視・通知対象IDがtargets.jsonにありません: {target_id}"
+                )
+
+            monitored_ids.add(target_id)
+
+    unlisted = sorted(valid_ids - seen_ids)
+
+    if unlisted:
+        print(
+            "::warning::highlight.md の監視・通知対象に未記載の施設は通知しません: "
+            + ", ".join(unlisted),
+            flush=True,
+        )
+
+    return monitored_ids
+
+
+def should_notify(entry, highlighted_ids, monitored_ids):
+    target_id = str(entry["target_id"])
+
+    if target_id in monitored_ids:
+        return True
+
+    return is_highlighted_entry(entry, highlighted_ids)
+
+
+def select_scan_targets(targets, highlighted_ids, monitored_ids):
+    scan_ids = set(monitored_ids) | set(highlighted_ids)
+
+    return [target for target in targets if str(target["id"]) in scan_ids]
 
 
 def load_auto_bookings(targets, lines):
@@ -1140,6 +1223,8 @@ def monitor(booking_executor, background, booking_jobs, lines, allow_booking, no
     with timed_step("施設・注目設定読込"):
         targets = load_targets()
         highlighted_ids = load_highlighted_ids(targets, lines)
+        monitored_ids = load_monitored_ids(targets, lines)
+        scan_targets = select_scan_targets(targets, highlighted_ids, monitored_ids)
     auto_bookings = {}
     auto_ok = True
 
@@ -1154,8 +1239,26 @@ def monitor(booking_executor, background, booking_jobs, lines, allow_booking, no
         print(f"自動申込設定エラー: {error}")
         auto_ok = False
 
+    scan_ids = {str(target["id"]) for target in scan_targets}
+    unscanned_bookings = sorted(
+        facility_id for facility_id in auto_bookings if facility_id not in scan_ids
+    )
+
+    if unscanned_bookings:
+        print(
+            "::warning::自動申込が設定されていますが、監視・通知対象でも注目施設でもないため"
+            "取得しません: " + ", ".join(unscanned_bookings),
+            flush=True,
+        )
+        auto_bookings = {
+            facility_id: days
+            for facility_id, days in auto_bookings.items()
+            if facility_id in scan_ids
+        }
+
     print(
-        f"監視対象: {len(targets)}施設、"
+        f"監視対象: {len(scan_targets)}施設（登録 {len(targets)}施設）、"
+        f"通知対象: {len(monitored_ids)}施設、"
         f"注目施設: {len(highlighted_ids)}施設"
     )
 
@@ -1194,7 +1297,7 @@ def monitor(booking_executor, background, booking_jobs, lines, allow_booking, no
     recheck_count = sum(len({day[:7] for day in days} & month_keys) for days in active_days.values())
     recheck_executor = background.enter_context(ThreadPoolExecutor(max_workers=max(1, recheck_count)))
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-        for target in sorted(targets, key=lambda item: not active_days.get(str(item["id"]))):
+        for target in sorted(scan_targets, key=lambda item: not active_days.get(str(item["id"]))):
             target_id = str(target["id"])
             old_entry = state.get(target_id, {})
             is_baseline = not old_entry or "months" not in old_entry
@@ -1242,7 +1345,11 @@ def monitor(booking_executor, background, booking_jobs, lines, allow_booking, no
         for result in successful_results:
             target_id = result["target_id"]
             current_months = result["months"]
-            entries = result["entries"]
+            entries = [
+                entry
+                for entry in result["entries"]
+                if should_notify(entry, highlighted_ids, monitored_ids)
+            ]
 
             old_entry = state.setdefault(target_id, {"months": {}})
             old_months = old_entry.setdefault("months", {})
