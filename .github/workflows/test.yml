@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  test:
+  monitor:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 70
@@ -40,7 +40,10 @@ jobs:
       - name: Install dependencies
         run: uv pip install --system -r requirements.txt
 
-      - name: Run configured checks
+      - name: Show runner IP
+        run: curl -fsS --max-time 10 https://ipconfig.io || true
+
+      - name: Run monitoring only
         id: watch
         env:
           BOOKING_DEFER_LEDGER_WRITE: "true"
@@ -55,7 +58,7 @@ jobs:
           BOOKING_EMAIL: ${{ secrets.BOOKING_EMAIL }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           COMMON_CALENDAR_URL: ${{ secrets.COMMON_CALENDAR_URL }}
-        run: python watch.py --hourly
+        run: python watch_split.py monitor
 
       - name: Persist state
         if: always() && steps.watch.outcome != 'skipped'
@@ -72,3 +75,52 @@ jobs:
               git push origin HEAD:main
             fi
           fi
+
+  booking:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Create targets.json
+        env:
+          TARGETS_JSON: ${{ secrets.TARGETS_JSON }}
+        run: |
+          printf '%s' "$TARGETS_JSON" > targets.json
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: false
+
+      - name: Install dependencies
+        run: uv pip install --system -r requirements.txt
+
+      - name: Show runner IP
+        run: curl -fsS --max-time 10 https://ipconfig.io || true
+
+      - name: Run auto booking only
+        id: watch
+        env:
+          BOOKING_DEFER_LEDGER_WRITE: "true"
+          BOOKING_ORIGIN: ${{ secrets.BOOKING_ORIGIN }}
+          BOOKING_BRANCH: main
+          BOOKING_GITHUB_TOKEN: ${{ github.token }}
+          BOOKING_MAIL_SENDER: ${{ secrets.BOOKING_MAIL_SENDER }}
+          RESERVATION_SYNC_URL: ${{ secrets.RESERVATION_SYNC_URL }}
+          BOOKING_GMAIL_OAUTH: ${{ secrets.BOOKING_GMAIL_OAUTH }}
+          RESERVATION_SYNC_SECRET: ${{ secrets.RESERVATION_SYNC_SECRET }}
+          BOOKING_APPLICANT: ${{ secrets.BOOKING_APPLICANT }}
+          BOOKING_EMAIL: ${{ secrets.BOOKING_EMAIL }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          COMMON_CALENDAR_URL: ${{ secrets.COMMON_CALENDAR_URL }}
+        run: python watch_split.py booking
