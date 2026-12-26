@@ -938,7 +938,7 @@ def pack_notice_messages(blocks):
     return messages
 
 
-RECHECK_INTERVAL = 10
+RECHECK_INTERVAL = 6
 
 
 class BookingRound:
